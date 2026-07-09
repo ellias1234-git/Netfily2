@@ -1,19 +1,16 @@
 export default async (request, context) => {
     const url = new URL(request.url);
-    
-    // شناسه یکتای اختصاصی شما (حتماً این را با یک UUID جدید و معتبر جایگزین کن)
+    // شناسه یکتای خود را اینجا قرار دهید (می‌توانید با یک UUID تصادفی جایگزین کنید)
     const userID = "d3b4e6a8-1234-5678-90ab-cdef12345678";
-    
+
     // ---------------------------------------------------------
     // ۱. پنل مدیریت گرافیکی (مسیر مخفی: /panel)
     // ---------------------------------------------------------
     if (url.pathname === "/panel") {
         const host = url.hostname;
-        // ساخت کانفیگ به صورت خودکار و هوشمند بر اساس دامنه‌ای که با آن وارد شده‌اید
         const vlessLink = `vless://${userID}@${host}:443?encryption=none&security=tls&sni=${host}&fp=randomized&type=ws&host=${host}&path=%2F#Netlify-VLESS`;
-        
-        const html = `
-        <!DOCTYPE html>
+
+        const html = `<!DOCTYPE html>
         <html lang="fa" dir="rtl">
         <head>
             <meta charset="UTF-8">
@@ -32,7 +29,7 @@ export default async (request, context) => {
         <body>
             <div class="container">
                 <h2>🚀 پنل سریع کانفیگ</h2>
-                <p>کانفیگ شما بر اساس دامنه فعلی آماده است. روی دکمه کلیک کنید:</p>
+                <p>کانفیگ شما بر اساس دامنه فعلی آماده است:</p>
                 <input type="text" id="vless-link" value="${vlessLink}" readonly>
                 <button onclick="copyConfig()">کپی کانفیگ 📋</button>
             </div>
@@ -41,40 +38,117 @@ export default async (request, context) => {
                     var copyText = document.getElementById("vless-link");
                     copyText.select();
                     document.execCommand("copy");
-                    alert("کانفیگ کپی شد! حالا وارد v2rayNG شو و از کلیپ‌بورد اضافه کن.");
+                    alert("کانفیگ کپی شد! حالا وارد v2rayNG شوید.");
                 }
             </script>
         </body>
         </html>`;
-        
-        return new Response(html, {
-            headers: { "content-type": "text/html; charset=utf-8" }
-        });
+
+        return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
 
     // ---------------------------------------------------------
-    // ۲. هسته پردازش ترافیک (ارتقا به WebSocket)
+    // ۲. هسته پردازش باینری ترافیک VLESS و مسیریابی
     // ---------------------------------------------------------
     if (request.headers.get("Upgrade") === "websocket") {
         const { socket, response } = Deno.upgradeWebSocket(request);
-        
-        socket.onopen = () => console.log("تونل امن برقرار شد");
-        
-        // در این بخش کدهای پردازش باینری پروتکل VLESS اجرا می‌شوند
-        socket.onmessage = (e) => { 
-            // مسیر انتقال ترافیک به سمت سرورهای هدف
+        let tcpConn = null;
+        let isFirstPacket = true;
+
+        socket.onmessage = async (e) => {
+            try {
+                const buffer = new Uint8Array(e.data);
+
+                // پردازش اولین بسته (هدر VLESS)
+                if (isFirstPacket) {
+                    isFirstPacket = false;
+                    if (buffer.byteLength < 24) return;
+
+                    // استخراج پورت سرور هدف
+                    const optLen = buffer[17];
+                    const portBuf = buffer.slice(19 + optLen, 21 + optLen);
+                    const port = (portBuf[0] << 8) + portBuf[1];
+
+                    // استخراج آدرس سرور هدف (IPv4 یا دامنه)
+                    const addrType = buffer[21 + optLen];
+                    let addrLen = 0;
+                    let address = "";
+                    let head = 22 + optLen;
+
+                    if (addrType === 1) {
+                        addrLen = 4;
+                        address = buffer.slice(head, head + addrLen).join('.');
+                    } else if (addrType === 2) {
+                        addrLen = buffer[head];
+                        head += 1;
+                        address = new TextDecoder().decode(buffer.slice(head, head + addrLen));
+                    } else {
+                        return;
+                    }
+
+                    head += addrLen;
+                    const rawData = buffer.slice(head);
+
+                    // برقراری اتصال TCP خام به مقصد
+                    tcpConn = await Deno.connect({ hostname: address, port: port });
+
+                    // ارسال دیتای اولیه
+                    if (rawData.byteLength > 0) {
+                        await tcpConn.write(rawData);
+                    }
+
+                    // بازگرداندن داده‌ها از TCP به کلاینت (WebSocket)
+                    (async () => {
+                        const readBuf = new Uint8Array(32768);
+                        let firstTCP = true;
+                        try {
+                            while (true) {
+                                const n = await tcpConn.read(readBuf);
+                                if (n === null || n === 0) break;
+
+                                // در پروتکل VLESS اولین پاسخ باید هدر تأیید داشته باشد
+                                if (firstTCP) {
+                                    firstTCP = false;
+                                    const responseHeader = new Uint8Array([0, 0]); // نسخه ۰، بدون افزونه
+                                    const chunk = new Uint8Array(2 + n);
+                                    chunk.set(responseHeader, 0);
+                                    chunk.set(readBuf.subarray(0, n), 2);
+                                    socket.send(chunk);
+                                } else {
+                                    socket.send(readBuf.subarray(0, n));
+                                }
+                            }
+                        } catch (error) {
+                            // در صورت خطای خواندن تونل بسته می‌شود
+                        } finally {
+                            tcpConn.close();
+                        }
+                    })();
+                } 
+                // پردازش بسته‌های بعدی (فقط ارسال دیتای خام)
+                else {
+                    if (tcpConn) {
+                        await tcpConn.write(buffer);
+                    }
+                }
+            } catch (error) {
+                console.error("خطا در پردازش باینری:", error);
+            }
         };
-        
-        socket.onerror = (e) => console.error("خطا در تونل:", e);
-        socket.onclose = () => console.log("تونل بسته شد");
+
+        socket.onclose = () => {
+            if (tcpConn) {
+                try { tcpConn.close(); } catch (e) {}
+            }
+        };
 
         return response;
     }
 
     // ---------------------------------------------------------
-    // ۳. صفحه گمراه‌کننده برای فریب ربات‌های فیلترینگ
+    // ۳. صفحه گمراه‌کننده برای فریب سیستم‌های فیلترینگ
     // ---------------------------------------------------------
-    return new Response("Service is running smoothly.", { 
+    return new Response("Service is running smoothly.", {
         status: 200,
         headers: { "content-type": "text/plain; charset=utf-8" }
     });
